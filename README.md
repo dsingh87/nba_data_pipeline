@@ -1,6 +1,6 @@
 # Basketball Game Data Pipeline
 
-A local pipeline for NBA box scores and play-by-play, with a one-time 2026 WNBA play-by-play archive. The original data is saved as JSON and the tables are stored as Parquet files that you can query with DuckDB.
+A local pipeline for NBA box scores and play-by-play, with a one-time 2026 WNBA box-score and play-by-play archive. The original data is saved as JSON and the tables are stored as Parquet files that you can query with DuckDB.
 
 ## Local data layout
 
@@ -13,11 +13,12 @@ data/
 │   ├── events/
 │   └── sync_runs/
 └── wnba/
+    ├── raw/box_scores/
     ├── raw/play_by_play/2026/
     └── events/
 ```
 
-NBA player-game files have one row per listed player per game, including players who didn't enter. NBA and WNBA event files have one row per play and one Parquet file per game. The WNBA archive contains the saved event records and box scores together. The WNBA archive manifest uses paths relative to its season folder. Local data is ignored by Git.
+NBA player-game files have one row per listed player per game, including players who didn't enter. NBA and WNBA event files have one row per play and one Parquet file per game. The WNBA play-by-play archive bundles event records and box scores, and the standalone WNBA box scores are in `data/wnba/raw/box_scores/`. The WNBA archive manifest uses paths relative to its season folder. Local data is ignored by Git.
 
 ## Run in VS Code
 
@@ -63,6 +64,14 @@ python events.py wnba
 ```
 
 Both commands read local files. They reuse Parquet that matches the source and rebuild only affected games. The WNBA command uses the existing archive and can be rerun to rebuild the tables from it.
+
+## Export WNBA box scores from the local archive
+
+```sh
+python wnba_box_scores.py 2026
+```
+
+The export reads the saved WNBA season archive and writes one `boxscore_<game_id>.json` file per game. Each file keeps the original team and player statistics and records their source. The command checks the archive checksums and final scores and reuses matching output files. It runs locally from the existing archive.
 
 ## Sync a whole NBA date
 
