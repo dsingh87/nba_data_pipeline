@@ -1,15 +1,15 @@
 import argparse
 from datetime import date, datetime, timedelta, timezone
 import json
-from pathlib import Path
 import re
 
 from nba_api.stats.endpoints import ScoreboardV3
 
-from download_game import EASTERN, download_game
+from download_game import EASTERN, NBA_DIR, download_game
+from events import build_nba_game
 from player_games import build_player_games
+from play_by_play import collect_play_by_play, has_play_by_play
 
-DATA_DIR = Path(__file__).resolve().parent / "data"
 RETRY_DAYS = 2
 
 
@@ -41,7 +41,7 @@ def sync_game(game, game_date, data_dir):
         return result
 
     try:
-        raw_dir = data_dir / "raw"
+        raw_dir = data_dir / "raw" / "box_scores"
         path, downloaded = download_game(game_id, raw_dir, game_date)
         result["raw_file"] = str(path.relative_to(data_dir))
         result["boxscore"] = "downloaded" if downloaded else "already_saved"
@@ -52,10 +52,28 @@ def sync_game(game, game_date, data_dir):
     except Exception as error:
         result["status"] = "failed"
         result["error"] = f"{type(error).__name__}: {error}"
+
+    if "raw_file" in result:
+        try:
+            events, downloaded = collect_play_by_play(path, data_dir)
+        except Exception as error:
+            result["play_by_play"] = "failed"
+            result["play_by_play_error"] = f"{type(error).__name__}: {error}"
+        else:
+            result["play_by_play"] = "downloaded" if downloaded else "already_saved"
+            result["play_by_play_events"] = events["events"]
+            try:
+                written, rows = build_nba_game(data_dir, path)
+            except Exception as error:
+                result["events_parquet"] = "failed"
+                result["events_parquet_error"] = f"{type(error).__name__}: {error}"
+            else:
+                result["events_parquet"] = "written" if written else "current"
+                result["event_rows_written"] = rows
     return result
 
 
-def sync_date(game_date, data_dir=DATA_DIR):
+def sync_date(game_date, data_dir=NBA_DIR):
     started_at = datetime.now(timezone.utc)
     run_id = started_at.strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = data_dir / "sync_runs" / game_date.isoformat() / run_id
@@ -85,8 +103,18 @@ def sync_date(game_date, data_dir=DATA_DIR):
         "rows_written": sum(game.get("rows_written", 0) for game in results),
         "pending": sum(game["status"] == "pending" for game in results),
         "failed": sum(game["status"] == "failed" for game in results),
+        "play_by_play_downloaded": sum(game.get("play_by_play") == "downloaded" for game in results),
+        "play_by_play_already_saved": sum(game.get("play_by_play") == "already_saved" for game in results),
+        "play_by_play_failed": sum(game.get("play_by_play") == "failed" for game in results),
+        "events_parquet_written": sum(game.get("events_parquet") == "written" for game in results),
+        "events_parquet_current": sum(game.get("events_parquet") == "current" for game in results),
+        "events_parquet_failed": sum(game.get("events_parquet") == "failed" for game in results),
+        "event_rows_written": sum(game.get("event_rows_written", 0) for game in results),
     }
-    if "scoreboard_error" in report or report["counts"]["failed"]:
+    counts = report["counts"]
+    if "scoreboard_error" in report or any(
+        counts[key] for key in ("failed", "play_by_play_failed", "events_parquet_failed")
+    ):
         report["status"] = "failed"
     elif report["counts"]["pending"]:
         report["status"] = "pending"
@@ -114,8 +142,12 @@ def date_is_complete(data_dir, game_date):
             and len(games) == report["scoreboard_game_count"]
             and all(
                 game["status"] == "ready"
-                and (data_dir / "raw" / f"boxscore_{game['game_id']}.json").is_file()
+                and (data_dir / "raw" / "box_scores" / f"boxscore_{game['game_id']}.json").is_file()
                 and (data_dir / "player_games" / f"{game['game_id']}.parquet").is_file()
+                and game.get("play_by_play") != "failed"
+                and has_play_by_play(data_dir, game["game_id"])
+                and game.get("events_parquet") != "failed"
+                and (data_dir / "events" / f"{game['game_id']}.parquet").is_file()
                 for game in games
             )
         )
@@ -135,7 +167,7 @@ def nightly_dates(data_dir, now):
 
 
 def print_report(report, receipt):
-    print(f"{report['game_date_et']} ET: {report['status']}")
+    print(f"{report['game_date_et']} ET box scores: {report['status']}")
     print(f"Games on scoreboard: {report['scoreboard_game_count']}")
     for label, count in report["counts"].items():
         print(f"{label.replace('_', ' ').capitalize()}: {count}")
@@ -144,8 +176,11 @@ def print_report(report, receipt):
     for game in report["games"]:
         if game["status"] == "failed":
             print(f"{game['game_id']}: {game['error']}")
+        if game.get("play_by_play") == "failed":
+            print(f"{game['game_id']} play-by-play: {game['play_by_play_error']}")
+        if game.get("events_parquet") == "failed":
+            print(f"{game['game_id']} events Parquet: {game['events_parquet_error']}")
     print(f"Report: {receipt}")
-
 
 
 def main():
@@ -155,7 +190,7 @@ def main():
     mode.add_argument("--nightly", action="store_true", help="Sync yesterday Eastern and retry recent gaps")
     args = parser.parse_args()
 
-    dates = nightly_dates(DATA_DIR, datetime.now(timezone.utc)) if args.nightly else [args.game_date]
+    dates = nightly_dates(NBA_DIR, datetime.now(timezone.utc)) if args.nightly else [args.game_date]
     if args.nightly:
         print("NBA dates to check: " + ", ".join(day.isoformat() for day in dates), flush=True)
 
