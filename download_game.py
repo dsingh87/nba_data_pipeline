@@ -9,7 +9,8 @@ from zoneinfo import ZoneInfo
 
 from nba_api.live.nba.endpoints.boxscore import BoxScore
 
-RAW_DIR = Path(__file__).resolve().parent / "data" / "raw"
+NBA_DIR = Path(__file__).resolve().parent / "data" / "nba"
+RAW_DIR = NBA_DIR / "raw" / "box_scores"
 EASTERN = ZoneInfo("America/New_York")
 
 

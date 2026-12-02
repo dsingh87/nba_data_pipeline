@@ -6,8 +6,9 @@ from tempfile import TemporaryDirectory
 
 import duckdb
 
-DATA_DIR = Path(__file__).resolve().parent / "data"
-TABLE_DIR = DATA_DIR / "player_games"
+from download_game import NBA_DIR, RAW_DIR
+
+TABLE_DIR = NBA_DIR / "player_games"
 TRANSFORM_VERSION = "1"
 
 PLAYER_ROWS = r"""
@@ -163,5 +164,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Add saved NBA games to the player table.")
     parser.add_argument("game_id", nargs="?", help="Optional game ID to process by itself")
     args = parser.parse_args()
-    updated, skipped, rows = build_player_games(DATA_DIR / "raw", TABLE_DIR, args.game_id)
+    updated, skipped, rows = build_player_games(RAW_DIR, TABLE_DIR, args.game_id)
     print(f"Game files updated: {updated}. Player rows written: {rows}. Games already current: {skipped}.")
