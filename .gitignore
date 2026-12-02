@@ -1,4 +1,7 @@
 .venv/
 __pycache__/
 data/raw/
+data/player_games.parquet
+data/player_games/
 .DS_Store
+data/sync_runs/
