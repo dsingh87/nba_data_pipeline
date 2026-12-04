@@ -1,5 +1,8 @@
 import argparse
 import hashlib
+import json
+from datetime import datetime
+from decimal import Decimal
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,9 +10,19 @@ from tempfile import TemporaryDirectory
 import duckdb
 
 from download_game import NBA_DIR, RAW_DIR
+from wnba_box_scores import WNBA_DIR
 
 TABLE_DIR = NBA_DIR / "player_games"
 TRANSFORM_VERSION = "1"
+WNBA_TRANSFORM_VERSION = "wnba-1"
+WNBA_TEAM_CODES = {"GS": "GSV", "LA": "LAS", "LV": "LVA", "NY": "NYL",
+                   "WSH": "WAS", "JPN": "JNT", "NIGER": "NGR"}
+PLAYER_SCHEMA = """
+    game_id VARCHAR, game_date_et DATE, tipoff_utc TIMESTAMPTZ,
+    team VARCHAR, opponent VARCHAR, player_id BIGINT, player_name VARCHAR,
+    roster_status VARCHAR, starter BOOLEAN, played BOOLEAN, minutes_raw VARCHAR,
+    minutes_seconds DECIMAL(12,3), source_file VARCHAR
+"""
 
 PLAYER_ROWS = r"""
 CREATE OR REPLACE TABLE player_games AS
@@ -61,7 +74,7 @@ def file_sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def already_built(db, output, source_hash):
+def already_built(db, output, source_hash, version=TRANSFORM_VERSION):
     if not output.is_file():
         return False
 
@@ -74,7 +87,7 @@ def already_built(db, output, source_hash):
         return False
     return (
         metadata.get("source_sha256") == source_hash
-        and metadata.get("transform_version") == TRANSFORM_VERSION
+        and metadata.get("transform_version") == version
     )
 
 
@@ -99,6 +112,10 @@ def write_game(db, raw_file, game_id, output, source_hash):
         raise ValueError(f"Expected one final game with two rosters in {raw_file.name}")
 
     db.execute(PLAYER_ROWS)
+    return publish_game(db, raw_file, output, source_hash, TRANSFORM_VERSION)
+
+
+def publish_game(db, raw_file, output, source_hash, version):
     rows, unique_keys, invalid_rows = db.execute("""
         SELECT count(*), count(DISTINCT (game_id, player_id)),
                count(*) FILTER (
@@ -120,7 +137,7 @@ def write_game(db, raw_file, game_id, output, source_hash):
                 FORMAT PARQUET, COMPRESSION ZSTD,
                 KV_METADATA {source_sha256: ?, transform_version: ?}
             )
-        """, [str(staging_file), source_hash, TRANSFORM_VERSION])
+        """, [str(staging_file), source_hash, version])
         if file_sha256(raw_file) != source_hash:
             raise ValueError(f"{raw_file.name} changed during the build. Run it again.")
         staging_file.replace(output)
@@ -128,14 +145,81 @@ def write_game(db, raw_file, game_id, output, source_hash):
     return rows
 
 
-def build_player_games(raw_dir, output_dir, game_id=None):
+def wnba_minutes(value):
+    if value is None or value in ("", "--"):
+        return None
+    if re.fullmatch(r"[0-9]+", str(value)):
+        return Decimal(value) * 60
+    match = re.fullmatch(r"([0-9]+):([0-5][0-9](?:\.[0-9]{1,3})?)", str(value))
+    if not match:
+        raise ValueError(f"Invalid WNBA minutes: {value}")
+    return Decimal(match[1]) * 60 + Decimal(match[2])
+
+
+def wnba_rows(box, game_id, source_file):
+    competition, = box["header"]["competitions"]
+    competitors = {team["homeAway"]: team for team in competition["competitors"]}
+    if (box["game_id"] != game_id or box["league"] != "WNBA"
+            or set(competitors) != {"home", "away"} or not competition["status"]["type"]["completed"]):
+        raise ValueError(f"Expected one final WNBA game in {source_file}")
+    tipoff = datetime.fromisoformat(competition["date"])
+    if tipoff.tzinfo is None:
+        raise ValueError(f"Missing tipoff timezone in {source_file}")
+    teams = {side: WNBA_TEAM_CODES.get(t["team"]["abbreviation"], t["team"]["abbreviation"])
+             for side, t in competitors.items()}
+    stats = box["boxscore"]
+    if box["source"] == "ESPN":
+        espn_players = {t["team"]["id"]: t["statistics"] for t in stats["players"]}
+    elif box["source"] != "WNBA":
+        raise ValueError(f"Unknown WNBA box-score source in {source_file}")
+    for side, other in (("home", "away"), ("away", "home")):
+        prefix = (game_id, box["game_date_et"], tipoff, teams[side], teams[other])
+        if box["source"] == "ESPN":
+            group, = espn_players[competitors[side]["team"]["id"]]
+            minutes_column = group["keys"].index("minutes")
+            for p in group["athletes"]:
+                identity = p["athlete"]
+                raw = p["stats"][minutes_column] if p["stats"] else None
+                seconds = wnba_minutes(raw)
+                played = False if p["didNotPlay"] else (True if seconds is not None else None)
+                reason = (p.get("reason") or "").casefold()
+                status = ("ACTIVE" if played or "coach's decision" in reason else
+                          "INACTIVE" if "inactive" in reason else None)
+                yield (*prefix, int(identity["id"]), identity["displayName"], status,
+                       p["starter"], played, raw, seconds if played else None, source_file)
+        else:
+            for p in stats[f"{side}Team"]["players"]:
+                raw = p["statistics"].get("minutes")
+                seconds = wnba_minutes(raw)
+                reason = p.get("comment") or ""
+                played = True if seconds is not None else (False if reason else None)
+                status = ("ACTIVE" if played or reason.startswith("DNP") else
+                          "INACTIVE" if reason.startswith(("DND", "NWT")) else None)
+                name = " ".join(part for part in (p.get("firstName"), p.get("familyName")) if part)
+                yield (*prefix, int(p["personId"]), name, status, bool(p["position"]), played,
+                       raw, seconds if played else None, source_file)
+
+
+def write_wnba_game(db, raw_file, game_id, output, source_hash):
+    rows = list(wnba_rows(json.loads(raw_file.read_bytes()), game_id, raw_file.name))
+    db.execute(f"CREATE OR REPLACE TEMP TABLE player_games ({PLAYER_SCHEMA})")
+    if not rows or len({row[3] for row in rows}) != 2:
+        raise ValueError(f"Expected two WNBA rosters in {raw_file.name}")
+    db.executemany("INSERT INTO player_games VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    return publish_game(db, raw_file, output, source_hash, WNBA_TRANSFORM_VERSION)
+
+
+def build_player_games(raw_dir, output_dir, game_id=None, *, league="nba"):
+    id_pattern = r"[0-9]{10}" if league == "nba" else r"[0-9]{9,10}"
+    version = TRANSFORM_VERSION if league == "nba" else WNBA_TRANSFORM_VERSION
+    build = write_game if league == "nba" else write_wnba_game
     if game_id is None:
         files = sorted(raw_dir.glob("boxscore_*.json"))
         if not files:
             raise ValueError(f"No box score JSON files found in {raw_dir}")
     else:
-        if re.fullmatch(r"[0-9]{10}", game_id) is None:
-            raise ValueError("Enter a 10-digit NBA game ID, including the leading zeros")
+        if re.fullmatch(id_pattern, game_id) is None:
+            raise ValueError(f"Enter a valid {league.upper()} game ID, including leading zeros")
         raw_file = raw_dir / f"boxscore_{game_id}.json"
         if not raw_file.is_file():
             raise ValueError(f"Download the box score for {game_id} first")
@@ -147,22 +231,26 @@ def build_player_games(raw_dir, output_dir, game_id=None):
         db.execute(DURATION_SECONDS)
         for raw_file in files:
             file_game_id = raw_file.stem.removeprefix("boxscore_")
-            if re.fullmatch(r"[0-9]{10}", file_game_id) is None:
+            if re.fullmatch(id_pattern, file_game_id) is None:
                 raise ValueError(f"Invalid game ID in {raw_file.name}")
             output = output_dir / f"{file_game_id}.parquet"
             source_hash = file_sha256(raw_file)
-            if already_built(db, output, source_hash):
+            if already_built(db, output, source_hash, version):
                 skipped += 1
                 continue
-            row_count += write_game(db, raw_file, file_game_id, output, source_hash)
+            row_count += build(db, raw_file, file_game_id, output, source_hash)
             updated += 1
 
     return updated, skipped, row_count
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Add saved NBA games to the player table.")
+    parser = argparse.ArgumentParser(description="Build player-game Parquet from saved box scores.")
     parser.add_argument("game_id", nargs="?", help="Optional game ID to process by itself")
+    parser.add_argument("--league", choices=("nba", "wnba"), default="nba")
     args = parser.parse_args()
-    updated, skipped, rows = build_player_games(RAW_DIR, TABLE_DIR, args.game_id)
+    directory = NBA_DIR if args.league == "nba" else WNBA_DIR
+    updated, skipped, rows = build_player_games(directory / "raw" / "box_scores",
+                                              directory / "player_games", args.game_id,
+                                              league=args.league)
     print(f"Game files updated: {updated}. Player rows written: {rows}. Games already current: {skipped}.")
