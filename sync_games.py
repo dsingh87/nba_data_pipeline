@@ -9,18 +9,21 @@ from download_game import EASTERN, NBA_DIR, download_game
 from events import build_nba_game
 from player_games import build_player_games
 from play_by_play import collect_play_by_play, has_play_by_play
+from stats_pipeline import (REQUEST_TIMEOUT, Collector, collect_stats, has_game_stats,
+                            nba_season, positive_seconds)
 
 RETRY_DAYS = 2
 
 
-def fetch_scoreboard(game_date, run_dir, report):
-    scoreboard = ScoreboardV3(game_date=game_date.isoformat(), league_id="00", timeout=15)
+def fetch_scoreboard(game_date, run_dir, report, *, timeout=REQUEST_TIMEOUT):
+    request = ScoreboardV3(game_date=game_date.isoformat(), league_id="00", get_request=False)
+    payload, url = Collector("nba", nba_season(game_date), run_dir, timeout=timeout).fetch(request)
     observed_at = datetime.now(timezone.utc).isoformat()
-    (run_dir / "scoreboard.json").write_text(scoreboard.get_response(), encoding="utf-8")
-    report["scoreboard_url"] = scoreboard.get_request_url()
+    (run_dir / "scoreboard.json").write_bytes(payload)
+    report["scoreboard_url"] = url
     report["scoreboard_observed_at_utc"] = observed_at
 
-    board = scoreboard.get_dict()["scoreboard"]
+    board = json.loads(payload)["scoreboard"]
     games = board["games"]
     if board["gameDate"] != game_date.isoformat() or not isinstance(games, list):
         raise ValueError("Scoreboard date or games list did not match the request")
@@ -33,7 +36,7 @@ def fetch_scoreboard(game_date, run_dir, report):
     return games
 
 
-def sync_game(game, game_date, data_dir):
+def sync_game(game, game_date, data_dir, *, timeout=REQUEST_TIMEOUT):
     game_id = game["gameId"]
     result = {"game_id": game_id, "scoreboard_status": game.get("gameStatusText")}
     if game["gameStatus"] != 3:
@@ -42,7 +45,7 @@ def sync_game(game, game_date, data_dir):
 
     try:
         raw_dir = data_dir / "raw" / "box_scores"
-        path, downloaded = download_game(game_id, raw_dir, game_date)
+        path, downloaded = download_game(game_id, raw_dir, game_date, timeout=timeout)
         result["raw_file"] = str(path.relative_to(data_dir))
         result["boxscore"] = "downloaded" if downloaded else "already_saved"
         updated, _, rows = build_player_games(raw_dir, data_dir / "player_games", game_id)
@@ -55,7 +58,7 @@ def sync_game(game, game_date, data_dir):
 
     if "raw_file" in result:
         try:
-            events, downloaded = collect_play_by_play(path, data_dir)
+            events, downloaded = collect_play_by_play(path, data_dir, timeout=timeout)
         except Exception as error:
             result["play_by_play"] = "failed"
             result["play_by_play_error"] = f"{type(error).__name__}: {error}"
@@ -73,7 +76,7 @@ def sync_game(game, game_date, data_dir):
     return result
 
 
-def sync_date(game_date, data_dir=NBA_DIR):
+def sync_date(game_date, data_dir=NBA_DIR, *, timeout=REQUEST_TIMEOUT):
     started_at = datetime.now(timezone.utc)
     run_id = started_at.strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = data_dir / "sync_runs" / game_date.isoformat() / run_id
@@ -82,17 +85,28 @@ def sync_date(game_date, data_dir=NBA_DIR):
         "game_date_et": game_date.isoformat(),
         "started_at_utc": started_at.isoformat(),
         "scoreboard_game_count": None,
+        "request_timeout_seconds": timeout,
         "games": [],
     }
 
     try:
-        games = fetch_scoreboard(game_date, run_dir, report)
+        games = fetch_scoreboard(game_date, run_dir, report, timeout=timeout)
     except Exception as error:
         report["scoreboard_error"] = f"{type(error).__name__}: {error}"
     else:
         report["scoreboard_game_count"] = len(games)
         for game in games:
-            report["games"].append(sync_game(game, game_date, data_dir))
+            report["games"].append(sync_game(game, game_date, data_dir, timeout=timeout))
+        final_ids = [game["gameId"] for game in games if game["gameStatus"] == 3]
+        if final_ids:
+            try:
+                report["league_stats"] = collect_stats(
+                    "nba", nba_season(game_date), data_dir,
+                    game_ids=final_ids, game_date=game_date.isoformat(), timeout=timeout,
+                )
+            except Exception as error:
+                report["league_stats"] = {"status": "partial",
+                                          "error": f"{type(error).__name__}: {error}"}
 
     results = report["games"]
     report["counts"] = {
@@ -140,6 +154,7 @@ def date_is_complete(data_dir, game_date):
             report["game_date_et"] == game_date.isoformat()
             and report["status"] == "complete"
             and len(games) == report["scoreboard_game_count"]
+            and (not games or report.get("league_stats", {}).get("status") == "complete")
             and all(
                 game["status"] == "ready"
                 and (data_dir / "raw" / "box_scores" / f"boxscore_{game['game_id']}.json").is_file()
@@ -148,6 +163,7 @@ def date_is_complete(data_dir, game_date):
                 and has_play_by_play(data_dir, game["game_id"])
                 and game.get("events_parquet") != "failed"
                 and (data_dir / "events" / f"{game['game_id']}.parquet").is_file()
+                and has_game_stats(data_dir, nba_season(game_date), game["game_id"])
                 for game in games
             )
         )
@@ -173,6 +189,10 @@ def print_report(report, receipt):
         print(f"{label.replace('_', ' ').capitalize()}: {count}")
     if "scoreboard_error" in report:
         print(report["scoreboard_error"])
+    stats = report.get("league_stats")
+    if stats:
+        print(f"League Stats: {stats['status']}")
+        print(stats.get("report") or stats.get("error"))
     for game in report["games"]:
         if game["status"] == "failed":
             print(f"{game['game_id']}: {game['error']}")
@@ -188,6 +208,8 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("game_date", nargs="?", type=date.fromisoformat, help="NBA game date in YYYY-MM-DD")
     mode.add_argument("--nightly", action="store_true", help="Sync yesterday Eastern and retry recent gaps")
+    parser.add_argument("--timeout", type=positive_seconds, default=REQUEST_TIMEOUT,
+                        help="Per-request network timeout in seconds (default: %(default)s)")
     args = parser.parse_args()
 
     dates = nightly_dates(NBA_DIR, datetime.now(timezone.utc)) if args.nightly else [args.game_date]
@@ -196,7 +218,7 @@ def main():
 
     statuses = []
     for day in dates:
-        report, receipt = sync_date(day)
+        report, receipt = sync_date(day, timeout=args.timeout)
         print_report(report, receipt)
         statuses.append(report["status"])
 

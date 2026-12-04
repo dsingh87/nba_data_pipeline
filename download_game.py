@@ -26,7 +26,7 @@ def check_boxscore(response, game_id, game_date=None):
             raise ValueError(f"Game {game_id} falls outside {game_date} Eastern")
 
 
-def download_game(game_id, raw_dir=RAW_DIR, game_date=None):
+def download_game(game_id, raw_dir=RAW_DIR, game_date=None, *, timeout=15):
     if re.fullmatch(r"[0-9]{10}", game_id) is None:
         raise ValueError("Enter a 10-digit NBA game ID, including the leading zeros")
 
@@ -43,7 +43,7 @@ def download_game(game_id, raw_dir=RAW_DIR, game_date=None):
                 raise ValueError(f"Could not validate saved capture {output}: {error}") from error
             return output, False
 
-        response = BoxScore(game_id=game_id, timeout=15).get_response()
+        response = BoxScore(game_id=game_id, timeout=timeout).get_response()
         check_boxscore(response, game_id, game_date)
         with TemporaryDirectory(dir=raw_dir, prefix=".boxscore-") as temp_dir:
             staging_file = Path(temp_dir) / output.name

@@ -49,7 +49,7 @@ def verify_events(payload, game_id, box):
     return len(actions)
 
 
-def collect_play_by_play(box_file, data_dir=NBA_DIR):
+def collect_play_by_play(box_file, data_dir=NBA_DIR, *, timeout=15):
     match = re.fullmatch(r"boxscore_([0-9]{10})\.json", box_file.name)
     if match is None:
         raise ValueError(f"Unexpected box score filename {box_file.name}")
@@ -74,7 +74,7 @@ def collect_play_by_play(box_file, data_dir=NBA_DIR):
                 raise ValueError(f"Saved play-by-play event count mismatch for {game_id}")
             return saved, False
 
-        response = PlayByPlay(game_id=game_id, timeout=15)
+        response = PlayByPlay(game_id=game_id, timeout=timeout)
         observed_at = datetime.now(timezone.utc).isoformat()
         payload = response.get_response().encode("utf-8")
         events = verify_events(payload, game_id, box)
